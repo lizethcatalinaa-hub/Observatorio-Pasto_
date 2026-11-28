@@ -575,7 +575,7 @@ def cargar_modelos_ia():
     print(f"IA: Gemini · modelo {LLM_MODEL} · embeddings {EMB_MODELO}")
 
 
-TOKENS_POR_MINUTO = 27000      # el plan gratis de Gemini permite 30.000 tokens/minuto en embeddings
+PRESUPUESTO = {"tpm": 26000}  # tokens/minuto que se intentan usar (el plan gratis permite 30.000); baja solo si Gemini rechaza
 _VENTANA = []                  # (momento, tokens) de las solicitudes del último minuto
 
 
@@ -583,7 +583,7 @@ def _esperar_cupo(tokens):
     while True:
         ahora = time.time()
         _VENTANA[:] = [(t, k) for t, k in _VENTANA if ahora - t < 60]
-        if sum(k for _, k in _VENTANA) + tokens <= TOKENS_POR_MINUTO or not _VENTANA:
+        if sum(k for _, k in _VENTANA) + tokens <= PRESUPUESTO["tpm"] or not _VENTANA:
             _VENTANA.append((ahora, tokens))
             return
         time.sleep(2)
@@ -596,7 +596,7 @@ def embeber(textos, tipo="RETRIEVAL_DOCUMENT", avance=None):
     lotes, actual, tok_actual = [], [], 0
     for t in textos:                                   # lotes de hasta ~6.000 tokens (estimación: 4 caracteres = 1 token)
         tok = len(t) // 4 + 1
-        if actual and (tok_actual + tok > 6000 or len(actual) >= 100):
+        if actual and (tok_actual + tok > 4000 or len(actual) >= 40):
             lotes.append((actual, tok_actual))
             actual, tok_actual = [], 0
         actual.append(t)
@@ -617,8 +617,14 @@ def embeber(textos, tipo="RETRIEVAL_DOCUMENT", avance=None):
                 if "429" not in texto and "RESOURCE_EXHAUSTED" not in texto or intento == 29:
                     raise
                 m = re.search(r"retry in ([\d.]+)s", texto)
-                time.sleep(float(m.group(1)) + 3 if m else 30)   # esperar lo que pide Gemini y reintentar
+                espera = float(m.group(1)) + 3 if m else 30
+                PRESUPUESTO["tpm"] = max(6000, int(PRESUPUESTO["tpm"] * 0.7))   # el cálculo se quedó corto: ir más despacio
+                print(f"  Gemini pidió esperar {espera:.0f} s (límite por minuto). Reintento {intento + 1}...", flush=True)
+                RAG.estado = (f"La IA se está preparando: {hechos} de {len(textos)} fragmentos procesados. "
+                              f"Esperando el límite por minuto de Gemini (reintento {intento + 1})...")
+                time.sleep(espera)   # esperar lo que pide Gemini y reintentar
         hechos += len(lote)
+        print(f"  Embeddings: {hechos} de {len(textos)}", flush=True)
         if avance:
             avance(hechos, len(textos))
     v = np.asarray(vectores, dtype=np.float32)
