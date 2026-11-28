@@ -566,7 +566,11 @@ def cargar_modelos_ia():
     if not clave:
         raise RuntimeError("falta la clave GEMINI_API_KEY (en Render: Environment -> Add Environment Variable).")
     from google import genai
-    GEMINI_CLIENT = genai.Client(api_key=clave)
+    from google.genai import types as _t
+    try:
+        GEMINI_CLIENT = genai.Client(api_key=clave, http_options=_t.HttpOptions(timeout=90_000))  # máx. 90 s por llamada
+    except Exception:
+        GEMINI_CLIENT = genai.Client(api_key=clave)
     GEMINI_MODELOS = elegir_modelos_gemini(GEMINI_CLIENT)
     embs = elegir_modelo_embeddings(GEMINI_CLIENT) if USAR_EMBEDDINGS else ["(sin embeddings: BM25)"]
     if not GEMINI_MODELOS or not embs:
@@ -918,6 +922,30 @@ def sombrear(fig, a, b, frecuencia):
                       annotation_text="Cuarentena", annotation_position="top left")
 
 
+# ------------------- PRECÁLCULO EN SEGUNDO PLANO -------------------
+# En Render la CPU es muy lenta: las tablas de robustez y el impulso-respuesta se calculan una sola vez
+# al arrancar y quedan guardados. Mientras tanto, esas secciones muestran "Calculando...".
+import threading as _th
+PRECALC = {"listo": False, "robustez": {}}
+_LOCK_CALC = _th.Lock()
+
+
+def _precalcular():
+    try:
+        for d in DELITOS:
+            for m in ["Binomial Negativa", "MCO"]:
+                with _LOCK_CALC:
+                    PRECALC["robustez"][(d, m)] = _comparar_especificaciones(d, m)
+            with _LOCK_CALC:
+                if d not in IRF:
+                    IRF[d] = escalar_irf(VARS[d])
+            print(f"  ✓ Precálculo listo: {DELITOS[d]}", flush=True)
+    except Exception as e:
+        print(f"⚠ Error en el precálculo: {e}", flush=True)
+    PRECALC["listo"] = True
+    print("✅ Precálculo terminado (robustez e impulso-respuesta)", flush=True)
+
+
 # ------------------- OBJETIVO 1: EVOLUCIÓN -------------------
 def grafico_tiempo(vars_sel, anio_ini, anio_fin, frecuencia, transformacion, media_movil, cuarentena):
     if not vars_sel:
@@ -1051,6 +1079,13 @@ def resultado_modelo(delito, modelo, especificacion):
 
 
 def comparar_especificaciones(delito, modelo):
+    if (delito, modelo) in PRECALC["robustez"]:
+        return PRECALC["robustez"][(delito, modelo)]
+    return pd.DataFrame([{"Especificación": "⏳ Calculando las pruebas de robustez (unos minutos después de que la "
+                                            "app arranca). Vuelva a elegir el modelo o el delito en un momento."}])
+
+
+def _comparar_especificaciones(delito, modelo):
     filas = []
     for nombre in especificaciones(delito):
         try:
@@ -1127,8 +1162,9 @@ def tabla_granger(nw):
 
 
 def grafico_irf(delito, direccion):
-    if delito not in IRF:              # se calcula la primera vez que se pide (ahorra tiempo al arrancar)
-        IRF[delito] = escalar_irf(VARS[delito])
+    if delito not in IRF:              # se calcula en segundo plano al arrancar
+        return fig_vacia("⏳ Calculando el impulso-respuesta (1.000 repeticiones). "
+                         "Vuelva a elegir el delito o la dirección en unos minutos.")
     if direccion == "td":
         resp, lo, hi = IRF[delito]["del_a_td"]
         titulo = f"Respuesta de los {DELITOS[delito].lower()} (%) a 1 p.p. más de desocupación"
@@ -1416,6 +1452,7 @@ Según la Binomial Negativa, un punto porcentual más de desocupación se asocia
     demo.load(tabla_datos, [d_cols, d_ini, d_fin], [d_tabla, d_file])
     demo.load(estado_biblioteca, None, estado)
 
+_th.Thread(target=_precalcular, daemon=True).start()
 print("\n🚀 Abriendo el observatorio...")
 kw_launch["share"] = EN_COLAB          # en Colab da un enlace .gradio.live
 if not EN_COLAB:                       # Render (u otra nube): escuchar en el puerto que asigna la plataforma
