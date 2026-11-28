@@ -575,22 +575,52 @@ def cargar_modelos_ia():
     print(f"IA: Gemini · modelo {LLM_MODEL} · embeddings {EMB_MODELO}")
 
 
-def embeber(textos, tipo="RETRIEVAL_DOCUMENT"):
-    """Vectores de Gemini, en lotes de 100, normalizados para similitud coseno."""
+TOKENS_POR_MINUTO = 27000      # el plan gratis de Gemini permite 30.000 tokens/minuto en embeddings
+_VENTANA = []                  # (momento, tokens) de las solicitudes del último minuto
+
+
+def _esperar_cupo(tokens):
+    while True:
+        ahora = time.time()
+        _VENTANA[:] = [(t, k) for t, k in _VENTANA if ahora - t < 60]
+        if sum(k for _, k in _VENTANA) + tokens <= TOKENS_POR_MINUTO or not _VENTANA:
+            _VENTANA.append((ahora, tokens))
+            return
+        time.sleep(2)
+
+
+def embeber(textos, tipo="RETRIEVAL_DOCUMENT", avance=None):
+    """Vectores de Gemini en lotes pequeños, respetando el límite de tokens por minuto del plan gratis."""
     from google.genai import types
-    vectores = []
-    for k in range(0, len(textos), 100):
-        lote = [t[:6000] for t in textos[k:k + 100]]
-        for intento in range(5):
+    textos = [t[:1500] for t in textos]
+    lotes, actual, tok_actual = [], [], 0
+    for t in textos:                                   # lotes de hasta ~6.000 tokens (estimación: 4 caracteres = 1 token)
+        tok = len(t) // 4 + 1
+        if actual and (tok_actual + tok > 6000 or len(actual) >= 100):
+            lotes.append((actual, tok_actual))
+            actual, tok_actual = [], 0
+        actual.append(t)
+        tok_actual += tok
+    if actual:
+        lotes.append((actual, tok_actual))
+    vectores, hechos = [], 0
+    for lote, tok in lotes:
+        for intento in range(30):
+            _esperar_cupo(tok)
             try:
                 r = GEMINI_CLIENT.models.embed_content(model=EMB_MODELO, contents=lote,
                                                        config=types.EmbedContentConfig(task_type=tipo))
                 vectores += [e.values for e in r.embeddings]
                 break
             except Exception as e:
-                if intento == 4:
+                texto = str(e)
+                if "429" not in texto and "RESOURCE_EXHAUSTED" not in texto or intento == 29:
                     raise
-                time.sleep(10 * (intento + 1))   # límite de solicitudes por minuto: esperar y reintentar
+                m = re.search(r"retry in ([\d.]+)s", texto)
+                time.sleep(float(m.group(1)) + 3 if m else 30)   # esperar lo que pide Gemini y reintentar
+        hechos += len(lote)
+        if avance:
+            avance(hechos, len(textos))
     v = np.asarray(vectores, dtype=np.float32)
     return v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-9)
 
@@ -611,7 +641,9 @@ def sincronizar_documentos():
                 print(f"  Error leyendo {a['name']}: {e}")
         if not documentos:
             raise RuntimeError("No hay documentos para la IA (PDF, .ipynb o .docx) en la carpeta.")
-        emb = embeber([d["text"] for d in documentos])
+        def avance(hechos, total):
+            RAG.estado = f"La IA se está preparando: {hechos} de {total} fragmentos procesados (puede tardar 10-15 minutos)..."
+        emb = embeber([d["text"] for d in documentos], avance=avance)
         indice = faiss.IndexFlatIP(emb.shape[1])
         indice.add(emb)
         RAG.documents, RAG.index = documentos, indice
