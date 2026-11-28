@@ -60,8 +60,11 @@ def descargar_carpeta_drive(forzar=False):
     if forzar or not glob.glob(os.path.join(CARPETA_DATOS, "**", "*.*"), recursive=True):
         print("Descargando la carpeta pública de Drive...")
         try:
-            gdown.download_folder(id=ID_CARPETA_DRIVE, output=CARPETA_DATOS, quiet=True,
-                                  use_cookies=False, remaining_ok=True)
+            try:
+                gdown.download_folder(id=ID_CARPETA_DRIVE, output=CARPETA_DATOS, quiet=True,
+                                      use_cookies=False, remaining_ok=True)
+            except TypeError:   # las versiones nuevas de gdown ya no tienen esas opciones
+                gdown.download_folder(id=ID_CARPETA_DRIVE, output=CARPETA_DATOS, quiet=True)
         except Exception as e:
             print(f"⚠ No se pudo descargar la carpeta de Drive: {e}\n"
                   "  Revisen que esté compartida como 'Cualquier persona con el enlace'.")
