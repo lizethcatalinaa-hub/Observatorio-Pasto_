@@ -568,13 +568,14 @@ def cargar_modelos_ia():
     from google import genai
     GEMINI_CLIENT = genai.Client(api_key=clave)
     GEMINI_MODELOS = elegir_modelos_gemini(GEMINI_CLIENT)
-    embs = elegir_modelo_embeddings(GEMINI_CLIENT)
+    embs = elegir_modelo_embeddings(GEMINI_CLIENT) if USAR_EMBEDDINGS else ["(sin embeddings: BM25)"]
     if not GEMINI_MODELOS or not embs:
         raise RuntimeError("la clave de Gemini no tiene modelos disponibles.")
     LLM_MODEL, EMB_MODELO, USAR_GEMINI = GEMINI_MODELOS[0], embs[0], True
     print(f"IA: Gemini · modelo {LLM_MODEL} · embeddings {EMB_MODELO}")
 
 
+USAR_EMBEDDINGS = False       # False = búsqueda por palabras clave (BM25) + palabras clave de Gemini: sin límites de cuota
 PRESUPUESTO = {"tpm": 26000}  # tokens/minuto que se intentan usar (el plan gratis permite 30.000); baja solo si Gemini rechaza
 _VENTANA = []                  # (momento, tokens) de las solicitudes del último minuto
 
@@ -647,11 +648,17 @@ def sincronizar_documentos():
                 print(f"  Error leyendo {a['name']}: {e}")
         if not documentos:
             raise RuntimeError("No hay documentos para la IA (PDF, .ipynb o .docx) en la carpeta.")
-        def avance(hechos, total):
-            RAG.estado = f"La IA se está preparando: {hechos} de {total} fragmentos procesados (puede tardar 10-15 minutos)..."
-        emb = embeber([d["text"] for d in documentos], avance=avance)
-        indice = faiss.IndexFlatIP(emb.shape[1])
-        indice.add(emb)
+        indice = None
+        if USAR_EMBEDDINGS:
+            def avance(hechos, total):
+                RAG.estado = f"La IA se está preparando: {hechos} de {total} fragmentos procesados (puede tardar 10-15 minutos)..."
+            try:
+                emb = embeber([d["text"] for d in documentos], avance=avance)
+                indice = faiss.IndexFlatIP(emb.shape[1])
+                indice.add(emb)
+            except Exception as e:
+                print(f"⚠ Sin embeddings ({e}); se usa solo la búsqueda por palabras clave.", flush=True)
+                indice = None
         RAG.documents, RAG.index = documentos, indice
         RAG.bm25 = BM25Okapi([re.findall(r"\w+", d["text"].lower()) for d in documentos])
         RAG.stats = {"pdf_files": sum(a["tipo"] == "pdf" for a in archivos),
@@ -689,10 +696,33 @@ def pregunta_por_otro_autor(consulta):
     return bool(re.search(r"et al|\(\d{4}\)|seg[uú]n [A-ZÁÉÍÓÚ][a-záéíóúñ]+|according to [A-Z][a-z]+", consulta))
 
 
+def palabras_clave(consulta):
+    """Gemini convierte la pregunta en palabras clave en español e inglés para la búsqueda BM25."""
+    if RAG.index is not None or GEMINI_CLIENT is None:
+        return ""
+    from google.genai import types
+    pedido = ("Para buscar en los documentos de una investigación económica sobre desocupación y delitos "
+              "patrimoniales y violentos en Pasto (Colombia), escribe de 10 a 20 palabras clave (sustantivos, "
+              "términos técnicos, nombres de modelos y autores) en español y en inglés que sirvan para encontrar "
+              "la respuesta a esta pregunta. Responde solo con las palabras separadas por espacios.\n\n"
+              f"Pregunta: {consulta}")
+    for modelo in [LLM_MODEL] + [m for m in GEMINI_MODELOS if m != LLM_MODEL]:
+        try:
+            r = GEMINI_CLIENT.models.generate_content(
+                model=modelo, contents=pedido,
+                config=types.GenerateContentConfig(temperature=0, max_output_tokens=2048))
+            return (r.text or "")[:500]
+        except Exception:
+            continue
+    return ""
+
+
 def busqueda_hibrida(consulta, k_sem=40, k_bm=40, k_final=4):
-    vec = embeber([consulta], "RETRIEVAL_QUERY")
-    _, idx_sem = RAG.index.search(vec, min(k_sem, len(RAG.documents)))
-    tokens = re.findall(r"\w+", consulta.lower())
+    idx_sem = [[]]
+    if RAG.index is not None:
+        vec = embeber([consulta], "RETRIEVAL_QUERY")
+        _, idx_sem = RAG.index.search(vec, min(k_sem, len(RAG.documents)))
+    tokens = re.findall(r"\w+", (consulta + " " + palabras_clave(consulta)).lower())
     idx_bm = []
     if tokens:
         sc = RAG.bm25.get_scores(tokens)
